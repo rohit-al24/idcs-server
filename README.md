@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Python Academic Calendar Upload API
 
 This is a small FastAPI service that implements:
@@ -36,3 +37,6 @@ curl.exe -i -X POST "http://localhost:7889/upload-academic-calendar" -H "Content
 
 - The parser tries to find a header row containing a "Date" column, but will also fall back to scanning columns for date-like values.
 - Response shape matches the frontend expectation: `{ success, events, errors, message }` and errors are returned as `{ error: "..." }`.
+=======
+# idcs-server
+>>>>>>> 09769bb68a6d10e7c5f1934a4b0546204d3b89db
