@@ -373,13 +373,24 @@ def _col_letter_to_index(col: str) -> int:
 def parse_cdap_from_excel(file_bytes: bytes) -> Dict[str, Any]:
     wb = load_workbook(io.BytesIO(file_bytes), data_only=True)
 
-    # Prefer the fixed sheet name, fallback to first sheet.
-    sheet_name = None
-    for name in wb.sheetnames:
-        if name.strip().lower() == "revised cdp":
-            sheet_name = name
-            break
-    ws = wb[sheet_name] if sheet_name else wb.worksheets[0]
+    if not wb.worksheets:
+        raise HTTPException(status_code=400, detail="Excel file has no worksheets")
+
+    # Revised CDP must be read from the 7th sheet (1-indexed).
+    # Fallback to a sheet named 'Revised CDP', then to the first sheet.
+    ws_cdap = None
+    if len(wb.worksheets) >= 7:
+        ws_cdap = wb.worksheets[6]
+    else:
+        sheet_name = None
+        for name in wb.sheetnames:
+            if name.strip().lower() == "revised cdp":
+                sheet_name = name
+                break
+        ws_cdap = wb[sheet_name] if sheet_name else wb.worksheets[0]
+
+    # IQAC DATA must be read from the 1st sheet (A..T, starting from row 4)
+    ws_iqac = wb.worksheets[0]
 
     # Fixed constraints from IQAC:
     # - headers in rows 11 and 12
@@ -432,8 +443,8 @@ def parse_cdap_from_excel(file_bytes: bytes) -> Dict[str, Any]:
     header_11: List[Any] = []
     header_12: List[Any] = []
     for c in range(col_start, col_end + 1):
-        header_11.append(ws.cell(row=header_row_1, column=c).value)
-        header_12.append(ws.cell(row=header_row_2, column=c).value)
+        header_11.append(ws_cdap.cell(row=header_row_1, column=c).value)
+        header_12.append(ws_cdap.cell(row=header_row_2, column=c).value)
 
     parsed_rows: List[Dict[str, Any]] = []
     units: List[Dict[str, Any]] = []
@@ -445,7 +456,7 @@ def parse_cdap_from_excel(file_bytes: bytes) -> Dict[str, Any]:
     def read_row(r: int, unit_index: int, unit_title: str) -> Dict[str, Any]:
         values: List[Any] = []
         for c in range(col_start, col_end + 1):
-            values.append(ws.cell(row=r, column=c).value)
+            values.append(ws_cdap.cell(row=r, column=c).value)
 
         record: Dict[str, Any] = {
             "excel_row": r,
@@ -471,7 +482,7 @@ def parse_cdap_from_excel(file_bytes: bytes) -> Dict[str, Any]:
     for unit_idx, start_row in enumerate(unit_start_rows, start=1):
         if start_row < data_start or start_row > data_end:
             continue
-        unit_title = _to_text(ws.cell(row=start_row, column=_col_letter_to_index("B")).value)
+        unit_title = _to_text(ws_cdap.cell(row=start_row, column=_col_letter_to_index("B")).value)
         if not unit_title:
             warnings.append({"unit": unit_idx, "row": start_row, "warning": "Missing unit title in column B"})
 
@@ -552,13 +563,59 @@ def parse_cdap_from_excel(file_bytes: bytes) -> Dict[str, Any]:
     active_learning_dropdown_rows = list(range(64, 71))
     active_learning_dropdown_options: List[List[str]] = []
     for r in active_learning_dropdown_rows:
-        cell_text = ws.cell(row=r, column=g_col).value
+        cell_text = ws_cdap.cell(row=r, column=g_col).value
         active_learning_dropdown_options.append(split_dropdown_options(_to_text(cell_text)))
+
+    # IQAC DATA parser: Sheet 1, columns A..T (20 columns), data starts from row 4.
+    iqac_row_start = 4
+    iqac_col_start = _col_letter_to_index("A")
+    iqac_col_end = _col_letter_to_index("T")
+    iqac_keys: List[str] = [
+        "year",
+        "dept",
+        "semester",
+        "section",
+        "rollNum",
+        "name",
+        "courseCategory",
+        "courseType",
+        "coursecode",
+        "courseName",
+        "internal",
+        "beforeCQI",
+        "ssa1",
+        "ssa2",
+        "cia1",
+        "cia2",
+        "form1",
+        "form2",
+        "model",
+        "eseMarks",
+    ]
+    if len(iqac_keys) != (iqac_col_end - iqac_col_start + 1):
+        raise HTTPException(status_code=500, detail="IQAC parser misconfigured: schema/column count mismatch")
+
+    iqac_rows: List[Dict[str, Any]] = []
+    max_row = ws_iqac.max_row or iqac_row_start
+    for r in range(iqac_row_start, max_row + 1):
+        vals: List[Any] = []
+        for c in range(iqac_col_start, iqac_col_end + 1):
+            vals.append(ws_iqac.cell(row=r, column=c).value)
+
+        # Skip fully empty rows
+        if all(v is None or (isinstance(v, str) and v.strip() == "") for v in vals):
+            continue
+
+        rec: Dict[str, Any] = {"excel_row": r}
+        for idx, k in enumerate(iqac_keys):
+            v = vals[idx] if idx < len(vals) else None
+            rec[k] = "" if v is None else _to_text(v)
+        iqac_rows.append(rec)
 
     return {
         "success": True,
         "meta": {
-            "sheet_used": ws.title,
+            "sheet_used": ws_cdap.title,
             "headers": {"row11": header_row_1, "row12": header_row_2, "col_start": "A", "col_end": "AG"},
             "data": {"row_start": data_start, "row_end": data_end},
             "unit_start_rows": unit_start_rows,
@@ -570,6 +627,13 @@ def parse_cdap_from_excel(file_bytes: bytes) -> Dict[str, Any]:
         "textbook": textbook_text,
         "reference": reference_text,
         "activeLearningOptions": active_learning_dropdown_options,
+        "iqac": {
+            "sheet_used": ws_iqac.title,
+            "row_start": iqac_row_start,
+            "col_start": "A",
+            "col_end": "T",
+        },
+        "iqacRows": iqac_rows,
         "warnings": warnings,
         "message": f"Parsed {len(parsed_rows)} rows across {len(units)} units",
     }
